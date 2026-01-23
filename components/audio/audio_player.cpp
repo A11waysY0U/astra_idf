@@ -22,6 +22,25 @@ static UiState *g_ui_state = nullptr;
 static i2s_chan_handle_t g_i2s_handle = NULL;
 static const char *g_mount_path = nullptr;
 
+static void apply_requested_track(UiState *st)
+{
+    if (!st || !st->track_change_requested) {
+        return;
+    }
+    int idx = (int)st->requested_file_index;
+    int n = (int)st->files.size();
+    if (n <= 0 || idx < 0 || idx >= n) {
+        st->requested_file_index = -1;
+        st->track_change_requested = false;
+        return;
+    }
+    st->current_file_index = idx;
+    st->current_filename = st->files[idx];
+    st->progress = 0.0f;
+    st->requested_file_index = -1;
+    st->track_change_requested = false;
+}
+
 static void update_vu_fft(UiState *st, const int16_t *pcm, int samples, int channels, int sample_rate)
 {
     if (!st || !pcm || samples <= 0 || channels <= 0) {
@@ -190,6 +209,9 @@ static void audio_task(void *arg)
     }
     
     while (true) {
+        if (g_ui_state) {
+            apply_requested_track(g_ui_state);
+        }
         if (g_ui_state && g_ui_state->playing && !g_ui_state->current_filename.empty()) {
             std::string filepath = std::string(g_mount_path ? g_mount_path : "") + "/" + g_ui_state->current_filename;
             FILE *f = fopen(filepath.c_str(), "rb");
@@ -219,10 +241,15 @@ static void audio_task(void *arg)
                 int bytes_in_buf = 0;
                 int current_sample_rate = 0;
                 bool is_eof = false;
+                bool ended_by_request = false;
                 esp_audio_simple_dec_info_t info = {};
                 bool info_ready = false;
                 
                 while (g_ui_state && g_ui_state->playing) {
+                    if (g_ui_state->track_change_requested) {
+                        ended_by_request = true;
+                        break;
+                    }
                     if (bytes_in_buf < MP3_BUF_SIZE && !is_eof) {
                         size_t to_read = MP3_BUF_SIZE - bytes_in_buf;
                         size_t read = fread(mp3_buf + bytes_in_buf, 1, to_read, f);
@@ -376,12 +403,17 @@ static void audio_task(void *arg)
                 ESP_LOGI(TAG, "Finished playing %s", filepath.c_str());
                 
                 if (g_ui_state->playing && !g_ui_state->files.empty()) {
-                    g_ui_state->current_file_index++;
-                    if (g_ui_state->current_file_index >= (int)g_ui_state->files.size()) {
-                        g_ui_state->current_file_index = 0;
+                    if (ended_by_request) {
+                        apply_requested_track(g_ui_state);
+                        vTaskDelay(pdMS_TO_TICKS(20));
+                    } else {
+                        g_ui_state->current_file_index++;
+                        if (g_ui_state->current_file_index >= (int)g_ui_state->files.size()) {
+                            g_ui_state->current_file_index = 0;
+                        }
+                        g_ui_state->current_filename = g_ui_state->files[g_ui_state->current_file_index];
+                        vTaskDelay(pdMS_TO_TICKS(500));
                     }
-                    g_ui_state->current_filename = g_ui_state->files[g_ui_state->current_file_index];
-                    vTaskDelay(pdMS_TO_TICKS(500));
                 } else {
                      g_ui_state->playing = false;
                      g_ui_state->progress = 0;

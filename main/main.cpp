@@ -1,8 +1,11 @@
 #include <stdint.h>
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
+#include "driver/gpio.h"
 
 #include "audio_player.h"
 #include "sd_card.h"
@@ -40,6 +43,117 @@ enum {
 };
 
 static UiState g_ui_state;
+
+static QueueHandle_t s_button_queue = nullptr;
+
+static void IRAM_ATTR gpio_button_isr(void *arg)
+{
+    int gpio_num = (int)(intptr_t)arg;
+    BaseType_t hp_task_woken = pdFALSE;
+    if (s_button_queue) {
+        xQueueSendFromISR(s_button_queue, &gpio_num, &hp_task_woken);
+    }
+    if (hp_task_woken == pdTRUE) {
+        portYIELD_FROM_ISR();
+    }
+}
+
+static void buttons_task(void *arg)
+{
+    const int gpios[] = {38, 39, 40, 41};
+    int64_t last_us[4] = {0, 0, 0, 0};
+
+    while (true) {
+        int gpio_num = -1;
+        if (xQueueReceive(s_button_queue, &gpio_num, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        int idx_in_list = -1;
+        for (int i = 0; i < 4; i++) {
+            if (gpios[i] == gpio_num) {
+                idx_in_list = i;
+                break;
+            }
+        }
+        if (idx_in_list < 0) {
+            continue;
+        }
+
+        int64_t now = esp_timer_get_time();
+        if (now - last_us[idx_in_list] < 150000) {
+            continue;
+        }
+        last_us[idx_in_list] = now;
+
+        if (gpio_get_level((gpio_num_t)gpio_num) != 0) {
+            continue;
+        }
+
+        if (g_ui_state.files.empty()) {
+            continue;
+        }
+
+        int n = (int)g_ui_state.files.size();
+        int cur = g_ui_state.current_file_index;
+        if (cur < 0 || cur >= n) {
+            cur = 0;
+        }
+
+        int target = cur;
+        switch (gpio_num) {
+        case 38:
+            target = (cur - 1 + n) % n;
+            break;
+        case 39:
+            target = (cur + 1) % n;
+            break;
+        case 40:
+            target = 0;
+            break;
+        case 41:
+            target = n - 1;
+            break;
+        default:
+            break;
+        }
+
+        g_ui_state.requested_file_index = target;
+        g_ui_state.track_change_requested = true;
+        g_ui_state.playing = true;
+    }
+}
+
+static void buttons_init()
+{
+    const uint64_t mask =
+        (1ULL << 38) |
+        (1ULL << 39) |
+        (1ULL << 40) |
+        (1ULL << 41);
+
+    s_button_queue = xQueueCreate(8, sizeof(int));
+
+    gpio_config_t io_conf = {};
+    io_conf.intr_type = GPIO_INTR_NEGEDGE;
+    io_conf.mode = GPIO_MODE_INPUT;
+    io_conf.pin_bit_mask = mask;
+    io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
+
+    esp_err_t err = gpio_install_isr_service(0);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_ERROR_CHECK(err);
+    }
+
+    ESP_ERROR_CHECK(gpio_isr_handler_add((gpio_num_t)38, gpio_button_isr, (void *)(intptr_t)38));
+    ESP_ERROR_CHECK(gpio_isr_handler_add((gpio_num_t)39, gpio_button_isr, (void *)(intptr_t)39));
+    ESP_ERROR_CHECK(gpio_isr_handler_add((gpio_num_t)40, gpio_button_isr, (void *)(intptr_t)40));
+    ESP_ERROR_CHECK(gpio_isr_handler_add((gpio_num_t)41, gpio_button_isr, (void *)(intptr_t)41));
+
+    xTaskCreate(buttons_task, "buttons_task", 4096, nullptr, 6, nullptr);
+}
 
 void app_main(void)
 {
@@ -79,6 +193,7 @@ void app_main(void)
     };
     i2s_chan_handle_t i2s_handle = audio_init_i2s(audio_pins);
     audio_start_task(&g_ui_state, i2s_handle, "/sdcard");
+    buttons_init();
 
     while (true) {
         renderUi(cv, g_ui_state);

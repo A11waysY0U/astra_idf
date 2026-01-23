@@ -258,6 +258,8 @@ struct UiState {
     int current_file_index{-1};
     std::string current_filename;
     int volume{10};
+    volatile bool track_change_requested{false};
+    volatile int requested_file_index{-1};
 };
 
 void renderUi(Canvas &cv, const UiState &st);
