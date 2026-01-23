@@ -4,12 +4,14 @@
 #include <string.h>
 #include <stdlib.h>
 #include <string>
+#include <math.h>
 
 #define MINIMP3_IMPLEMENTATION
 #define MINIMP3_NO_STDIO
 #include "minimp3.h"
 
 #include "driver/gpio.h"
+#include "esp_dsp.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -21,6 +23,117 @@ static const char *TAG = "audio_player";
 static UiState *g_ui_state = nullptr;
 static i2s_chan_handle_t g_i2s_handle = NULL;
 static const char *g_mount_path = nullptr;
+
+static void update_vu_fft(UiState *st, const int16_t *pcm, int samples, int channels)
+{
+    if (!st || !pcm || samples <= 0 || channels <= 0) {
+        return;
+    }
+
+    constexpr int kFftN = 256;
+    static bool s_fft_inited = false;
+    static __attribute__((aligned(16))) float s_window[kFftN];
+    static __attribute__((aligned(16))) float s_fft[kFftN * 2];
+    static __attribute__((aligned(16))) float s_ring[kFftN];
+    static int s_ring_pos = 0;
+    static int s_ring_count = 0;
+    static int s_since_fft = 0;
+
+    if (!s_fft_inited) {
+        if (dsps_fft2r_init_fc32(nullptr, kFftN) == ESP_OK) {
+            dsps_wind_hann_f32(s_window, kFftN);
+            s_fft_inited = true;
+        } else {
+            return;
+        }
+    }
+
+    for (int i = 0; i < samples; i++) {
+        int32_t acc = 0;
+        for (int ch = 0; ch < channels; ch++) {
+            acc += pcm[i * channels + ch];
+        }
+        float mono = (float)acc / (float)(channels * 32768.0f);
+        s_ring[s_ring_pos] = mono;
+        s_ring_pos++;
+        if (s_ring_pos >= kFftN) {
+            s_ring_pos = 0;
+        }
+        if (s_ring_count < kFftN) {
+            s_ring_count++;
+        }
+        s_since_fft++;
+    }
+
+    if (s_ring_count < kFftN) {
+        return;
+    }
+    if (s_since_fft < (kFftN / 2)) {
+        return;
+    }
+    s_since_fft = 0;
+
+    for (int i = 0; i < kFftN; i++) {
+        int idx = s_ring_pos + i;
+        if (idx >= kFftN) {
+            idx -= kFftN;
+        }
+        float v = s_ring[idx] * s_window[i];
+        s_fft[i * 2 + 0] = v;
+        s_fft[i * 2 + 1] = 0.0f;
+    }
+
+    dsps_fft2r_fc32(s_fft, kFftN);
+    dsps_bit_rev_fc32(s_fft, kFftN);
+
+    constexpr int kBands = 8;
+    constexpr float kGain = 12.0f;
+    int bins = kFftN / 2;
+    int band_bins = bins / kBands;
+    if (band_bins < 1) {
+        band_bins = 1;
+    }
+
+    for (int b = 0; b < kBands; b++) {
+        int start = 1 + b * band_bins;
+        int end = 1 + (b + 1) * band_bins - 1;
+        if (b == (kBands - 1)) {
+            end = bins - 1;
+        }
+        if (start > (bins - 1)) {
+            start = bins - 1;
+        }
+        if (end > (bins - 1)) {
+            end = bins - 1;
+        }
+        if (end < start) {
+            end = start;
+        }
+
+        float max_mag = 0.0f;
+        for (int k = start; k <= end; k++) {
+            float re = s_fft[k * 2 + 0];
+            float im = s_fft[k * 2 + 1];
+            float mag = sqrtf(re * re + im * im);
+            if (mag > max_mag) {
+                max_mag = mag;
+            }
+        }
+
+        float norm = max_mag / (float)(kFftN / 2);
+        int level = (int)(norm * 255.0f * kGain);
+        if (level > 255) {
+            level = 255;
+        }
+        if (level < 0) {
+            level = 0;
+        }
+
+        int prev = (int)st->vu[b];
+        int decayed = (prev * 220) / 255;
+        st->vu[b] = (uint8_t)((level > decayed) ? level : decayed);
+    }
+}
 
 static void audio_task(void *arg)
 {
@@ -103,13 +216,8 @@ static void audio_task(void *arg)
                         if (g_i2s_handle) {
                             i2s_channel_write(g_i2s_handle, pcm_buf, bytes_to_write, &bytes_written, 1000);
                         }
-                        
-                        if (samples > 8) {
-                             for(int i=0; i<8; i++) {
-                                 int16_t val = pcm_buf[i * info.channels];
-                                 g_ui_state->vu[i] = (uint8_t)(abs(val) / 128);
-                             }
-                        }
+
+                        update_vu_fft(g_ui_state, pcm_buf, samples, info.channels);
                     }
                     
                     if (info.frame_bytes > 0) {
@@ -156,6 +264,12 @@ static void audio_task(void *arg)
                 ESP_LOGE(TAG, "Failed to open file %s", filepath.c_str());
                 g_ui_state->playing = false;
                 vTaskDelay(pdMS_TO_TICKS(1000));
+            }
+        }
+
+        if (g_ui_state && !g_ui_state->playing) {
+            for (int i = 0; i < 8; i++) {
+                g_ui_state->vu[i] = (uint8_t)(((int)g_ui_state->vu[i] * 220) / 255);
             }
         }
         vTaskDelay(pdMS_TO_TICKS(100));
