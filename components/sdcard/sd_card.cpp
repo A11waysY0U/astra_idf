@@ -63,16 +63,33 @@ std::vector<std::string> sdcard_scan_mp3(const char *path)
 
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
+        if (entry->d_name[0] == '\0') {
+            continue;
+        }
+        std::string fname = entry->d_name;
+        if (fname == "." || fname == "..") {
+            continue;
+        }
+        bool is_file = false;
         if (entry->d_type == DT_REG) {
-            std::string fname = entry->d_name;
-            std::string ext = "";
-            size_t dot = fname.find_last_of(".");
-            if (dot != std::string::npos) {
-                ext = fname.substr(dot);
-                std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-                if (ext == ".mp3") {
-                    files.push_back(fname);
-                }
+            is_file = true;
+        } else if (entry->d_type == DT_UNKNOWN) {
+            std::string fullpath = std::string(path) + "/" + fname;
+            struct stat st = {};
+            if (stat(fullpath.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                is_file = true;
+            }
+        }
+        if (!is_file) {
+            continue;
+        }
+        std::string ext = "";
+        size_t dot = fname.find_last_of(".");
+        if (dot != std::string::npos) {
+            ext = fname.substr(dot);
+            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+            if (ext == ".mp3" || ext == ".flac" || ext == ".fla") {
+                files.push_back(fname);
             }
         }
     }

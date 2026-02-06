@@ -16,5 +16,6 @@
     "--query-driver=**",
     "--compile-commands-dir=e:\\idf-projects\\mp3_ips\\build"
   ],
-  "idf.flashType": "UART"
+  "idf.flashType": "UART",
+  "idf.currentSetup": "D:/Espressif/frameworks/esp-idf-v5.5.1/"
 }

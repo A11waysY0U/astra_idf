@@ -4,6 +4,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <string>
+#include <algorithm>
+#include <cctype>
 #include <math.h>
 
 #include "driver/gpio.h"
@@ -21,6 +23,39 @@ static const char *TAG = "audio_player";
 static UiState *g_ui_state = nullptr;
 static i2s_chan_handle_t g_i2s_handle = NULL;
 static const char *g_mount_path = nullptr;
+
+static std::string file_ext_lower(const std::string &name)
+{
+    size_t dot = name.find_last_of('.');
+    if (dot == std::string::npos) {
+        return "";
+    }
+    std::string ext = name.substr(dot);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+    return ext;
+}
+
+static esp_audio_simple_dec_type_t select_dec_type(const std::string &name)
+{
+    std::string ext = file_ext_lower(name);
+    if (ext == ".flac" || ext == ".fla") {
+        return ESP_AUDIO_SIMPLE_DEC_TYPE_FLAC;
+    }
+    return ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
+}
+
+static const char *dec_type_name(esp_audio_simple_dec_type_t type)
+{
+    switch (type) {
+    case ESP_AUDIO_SIMPLE_DEC_TYPE_FLAC:
+        return "flac";
+    case ESP_AUDIO_SIMPLE_DEC_TYPE_MP3:
+        return "mp3";
+    default:
+        return "unknown";
+    }
+}
 
 static void apply_requested_track(UiState *st)
 {
@@ -196,10 +231,10 @@ static void update_vu_fft(UiState *st, const int16_t *pcm, int samples, int chan
 
 static void audio_task(void *arg)
 {
-    const size_t MP3_BUF_SIZE = 4096;
-    uint8_t *mp3_buf = (uint8_t *)heap_caps_malloc(MP3_BUF_SIZE, MALLOC_CAP_SPIRAM);
-    if (!mp3_buf) {
-        mp3_buf = (uint8_t *)malloc(MP3_BUF_SIZE);
+    const size_t INPUT_BUF_SIZE = 4096;
+    uint8_t *input_buf = (uint8_t *)heap_caps_malloc(INPUT_BUF_SIZE, MALLOC_CAP_SPIRAM);
+    if (!input_buf) {
+        input_buf = (uint8_t *)malloc(INPUT_BUF_SIZE);
     }
 
     size_t pcm_buf_bytes = 16 * 1024;
@@ -222,8 +257,9 @@ static void audio_task(void *arg)
                 long file_size = ftell(f);
                 fseek(f, 0, SEEK_SET);
 
+                esp_audio_simple_dec_type_t dec_type = select_dec_type(g_ui_state->current_filename);
                 esp_audio_simple_dec_cfg_t dec_cfg = {};
-                dec_cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
+                dec_cfg.dec_type = dec_type;
                 dec_cfg.dec_cfg = nullptr;
                 dec_cfg.cfg_size = 0;
                 dec_cfg.use_frame_dec = false;
@@ -231,7 +267,7 @@ static void audio_task(void *arg)
                 esp_audio_simple_dec_handle_t dec = nullptr;
                 esp_audio_err_t dec_err = esp_audio_simple_dec_open(&dec_cfg, &dec);
                 if (dec_err != ESP_AUDIO_ERR_OK) {
-                    ESP_LOGE(TAG, "mp3 decoder open failed: %d", (int)dec_err);
+                    ESP_LOGE(TAG, "%s decoder open failed: %d", dec_type_name(dec_type), (int)dec_err);
                     fclose(f);
                     g_ui_state->playing = false;
                     vTaskDelay(pdMS_TO_TICKS(500));
@@ -250,9 +286,9 @@ static void audio_task(void *arg)
                         ended_by_request = true;
                         break;
                     }
-                    if (bytes_in_buf < MP3_BUF_SIZE && !is_eof) {
-                        size_t to_read = MP3_BUF_SIZE - bytes_in_buf;
-                        size_t read = fread(mp3_buf + bytes_in_buf, 1, to_read, f);
+                    if (bytes_in_buf < INPUT_BUF_SIZE && !is_eof) {
+                        size_t to_read = INPUT_BUF_SIZE - bytes_in_buf;
+                        size_t read = fread(input_buf + bytes_in_buf, 1, to_read, f);
                         if (read > 0) {
                             bytes_in_buf += read;
                         } else {
@@ -265,7 +301,7 @@ static void audio_task(void *arg)
                     }
 
                     esp_audio_simple_dec_raw_t raw = {};
-                    raw.buffer = mp3_buf;
+                    raw.buffer = input_buf;
                     raw.len = (uint32_t)bytes_in_buf;
                     raw.eos = is_eof;
                     raw.consumed = 0;
@@ -298,7 +334,7 @@ static void audio_task(void *arg)
 
                     if (dec_err != ESP_AUDIO_ERR_OK) {
                         if (bytes_in_buf > 0 && !is_eof) {
-                            memmove(mp3_buf, mp3_buf + 1, bytes_in_buf - 1);
+                            memmove(input_buf, input_buf + 1, bytes_in_buf - 1);
                             bytes_in_buf--;
                         } else {
                             break;
@@ -307,7 +343,7 @@ static void audio_task(void *arg)
 
                     if (raw.consumed > 0) {
                         if (raw.consumed <= (uint32_t)bytes_in_buf) {
-                            memmove(mp3_buf, mp3_buf + raw.consumed, bytes_in_buf - (int)raw.consumed);
+                            memmove(input_buf, input_buf + raw.consumed, bytes_in_buf - (int)raw.consumed);
                             bytes_in_buf -= (int)raw.consumed;
                         } else {
                             bytes_in_buf = 0;
@@ -434,7 +470,7 @@ static void audio_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(100));
     }
     
-    if (mp3_buf) free(mp3_buf);
+    if (input_buf) free(input_buf);
     if (pcm_buf) free(pcm_buf);
     vTaskDelete(NULL);
 }

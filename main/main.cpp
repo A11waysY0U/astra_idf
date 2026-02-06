@@ -178,11 +178,17 @@ void app_main(void)
 
     g_ui_state.files = sdcard_scan_mp3("/sdcard");
     if (!g_ui_state.files.empty()) {
+        ESP_LOGI(TAG, "Found %d audio files:", (int)g_ui_state.files.size());
+        for (size_t i = 0; i < g_ui_state.files.size(); i++) {
+            ESP_LOGI(TAG, "[%d] %s", (int)i, g_ui_state.files[i].c_str());
+        }
+    }
+    if (!g_ui_state.files.empty()) {
         g_ui_state.current_file_index = 0;
         g_ui_state.current_filename = g_ui_state.files[0];
         g_ui_state.playing = true; // Auto play first file
     } else {
-        ESP_LOGW(TAG, "No MP3 files found");
+        ESP_LOGW(TAG, "No audio files found");
     }
 
     AudioPins audio_pins = {
